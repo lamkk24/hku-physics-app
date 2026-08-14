@@ -36,7 +36,7 @@ except:
     active_bank = "Mechanics"
 
 # Exam Settings
-MAX_QUESTIONS = 20
+MAX_QUESTIONS = 5
 TIME_LIMIT_SECONDS = time_limit_mins * 60 
 
 # --- LOAD THE CORRECT QUESTION BANK ---
