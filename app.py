@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 import random
 import re
@@ -27,6 +28,14 @@ LOG_HEADERS = [
     "pilot_notes",
 ]
 
+SESSION_HEADERS = [
+    "student_id",
+    "bank_name",
+    "student_year",
+    "start_epoch",
+    "question_order",
+]
+
 # --- 2. INITIALIZE CONNECTIONS ---
 conn = st.connection("gsheets", type=GSheetsConnection)
 SPREADSHEET_ID = st.secrets["SPREADSHEET_ID"]
@@ -49,25 +58,32 @@ def get_gspread_spreadsheet():
 
 
 @st.cache_resource
-def get_log_worksheet():
-    """Ensure Responses_Log exists with headers once per server session."""
+def get_worksheet_with_headers(tab_name: str, headers: tuple[str, ...]):
+    """Ensure a worksheet exists with headers once per server session."""
     sh = get_gspread_spreadsheet()
     try:
-        ws = sh.worksheet("Responses_Log")
+        ws = sh.worksheet(tab_name)
     except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title="Responses_Log", rows=1000, cols=len(LOG_HEADERS))
-        ws.append_row(LOG_HEADERS, value_input_option="USER_ENTERED")
+        ws = sh.add_worksheet(title=tab_name, rows=1000, cols=len(headers))
+        ws.append_row(list(headers), value_input_option="USER_ENTERED")
         return ws
 
     if not ws.row_values(1):
-        ws.append_row(LOG_HEADERS, value_input_option="USER_ENTERED")
+        ws.append_row(list(headers), value_input_option="USER_ENTERED")
     return ws
 
 
 def append_response_row(row_dict: dict):
     """Atomically append one student response without overwriting concurrent submissions."""
-    ws = get_log_worksheet()
+    ws = get_worksheet_with_headers("Responses_Log", tuple(LOG_HEADERS))
     row_values = [row_dict.get(col, "") for col in LOG_HEADERS]
+    ws.append_row(row_values, value_input_option="USER_ENTERED")
+
+
+def append_session_row(row_dict: dict):
+    """Atomically register a new student quiz session so refreshes preserve timer and order."""
+    ws = get_worksheet_with_headers("Active_Sessions", tuple(SESSION_HEADERS))
+    row_values = [row_dict.get(col, "") for col in SESSION_HEADERS]
     ws.append_row(row_values, value_input_option="USER_ENTERED")
 
 
@@ -93,6 +109,189 @@ def upsert_worksheet_df(tab_name: str, data_df: pd.DataFrame, allow_overwrite: b
     return True
 
 
+def fetch_student_progress(student_id: str, bank_name: str) -> tuple[dict | None, dict[str, int]]:
+    """Load an existing session record and map of already-logged {question_id: is_correct}."""
+    target_sid = student_id.strip().lower()
+    target_bank = str(bank_name).strip()
+
+    session_record = None
+    sessions_ws = get_worksheet_with_headers("Active_Sessions", tuple(SESSION_HEADERS))
+    for rec in sessions_ws.get_all_records():
+        if (
+            str(rec.get("student_id", "")).strip().lower() == target_sid
+            and str(rec.get("bank_name", "")).strip() == target_bank
+        ):
+            session_record = rec
+
+    answered_map: dict[str, int] = {}
+    log_ws = get_worksheet_with_headers("Responses_Log", tuple(LOG_HEADERS))
+    for rec in log_ws.get_all_records():
+        if (
+            str(rec.get("student_id", "")).strip().lower() == target_sid
+            and str(rec.get("bank_name", "")).strip() == target_bank
+        ):
+            qid = str(rec.get("question_id", "")).strip()
+            if qid and qid not in answered_map:
+                is_corr_val = str(rec.get("is_correct", "0")).strip().upper()
+                answered_map[qid] = 1 if is_corr_val in {"1", "1.0", "TRUE"} else 0
+
+    return session_record, answered_map
+
+
+def delete_student_records(student_id: str, bank_name: str, clear_responses: bool = False) -> tuple[int, int]:
+    """Delete matching rows bottom-to-top so concurrent appends at the bottom remain intact."""
+    target_sid = student_id.strip().lower()
+    target_bank = str(bank_name).strip()
+    removed_sessions = 0
+    removed_logs = 0
+
+    def _delete_matching(ws):
+        all_rows = ws.get_all_values()
+        if len(all_rows) <= 1:
+            return 0
+        headers = [h.strip() for h in all_rows[0]]
+        if "student_id" not in headers or "bank_name" not in headers:
+            return 0
+        sid_col = headers.index("student_id")
+        bank_col = headers.index("bank_name")
+
+        rows_to_delete = [
+            row_idx
+            for row_idx, row in enumerate(all_rows[1:], start=2)
+            if len(row) > max(sid_col, bank_col)
+            and row[sid_col].strip().lower() == target_sid
+            and row[bank_col].strip() == target_bank
+        ]
+        for row_idx in reversed(rows_to_delete):
+            ws.delete_rows(row_idx)
+        return len(rows_to_delete)
+
+    sessions_ws = get_worksheet_with_headers("Active_Sessions", tuple(SESSION_HEADERS))
+    removed_sessions = _delete_matching(sessions_ws)
+
+    if clear_responses:
+        log_ws = get_worksheet_with_headers("Responses_Log", tuple(LOG_HEADERS))
+        removed_logs = _delete_matching(log_ws)
+
+    return removed_sessions, removed_logs
+
+
+def build_deterministic_order(
+    question_ids: list[str], student_id: str, bank_name: str, shuffle: bool, limit: int
+) -> list[str]:
+    """Generate a reproducible per-student question order."""
+    ordered = list(question_ids)
+    if shuffle:
+        seed_hex = hashlib.sha256(
+            f"{student_id.strip().lower()}::{str(bank_name).strip()}".encode("utf-8")
+        ).hexdigest()
+        rng = random.Random(int(seed_hex, 16))
+        rng.shuffle(ordered)
+    return ordered[:limit]
+
+
+def find_next_unanswered_index(questions: list[dict], answered_ids: set[str], start_at: int = 0) -> int:
+    """Return the index of the next unanswered question, or len(questions) if all done."""
+    for idx in range(start_at, len(questions)):
+        qid = str(questions[idx].get("question_id", f"Q{idx + 1}")).strip()
+        if qid not in answered_ids:
+            return idx
+    return len(questions)
+
+
+def start_or_resume_session(
+    student_id: str,
+    student_year: str,
+    bank_df: pd.DataFrame,
+    bank_name: str,
+    max_q: int,
+    shuffle: bool,
+    limit_mins: int,
+):
+    """Initialize a new quiz session or restore an existing one from Google Sheets."""
+    clean_sid = student_id.strip()
+    clean_bank = str(bank_name).strip()
+
+    q_records = bank_df.to_dict(orient="records")
+    q_map = {str(r["question_id"]).strip(): r for r in q_records}
+    all_qids = list(q_map.keys())
+    planned_total = min(max_q, len(all_qids))
+
+    session_record, answered_map = fetch_student_progress(clean_sid, clean_bank)
+    now = time.time()
+
+    if session_record:
+        saved_order = [
+            qid.strip()
+            for qid in str(session_record.get("question_order", "")).split(" | ")
+            if qid.strip() in q_map
+        ]
+        if not saved_order:
+            saved_order = build_deterministic_order(
+                all_qids, clean_sid, clean_bank, shuffle, planned_total
+            )
+        try:
+            quiz_start_time = float(session_record.get("start_epoch", now))
+        except (TypeError, ValueError):
+            quiz_start_time = now
+        restored_year = str(session_record.get("student_year", "")).strip() or student_year
+        resumed = True
+    else:
+        saved_order = build_deterministic_order(
+            all_qids, clean_sid, clean_bank, shuffle, planned_total
+        )
+        quiz_start_time = now
+        restored_year = student_year
+        resumed = len(answered_map) > 0
+        append_session_row(
+            {
+                "student_id": clean_sid,
+                "bank_name": clean_bank,
+                "student_year": restored_year,
+                "start_epoch": round(quiz_start_time, 2),
+                "question_order": " | ".join(saved_order),
+            }
+        )
+
+    session_questions = [q_map[qid] for qid in saved_order]
+    session_qid_set = set(saved_order)
+    answered_in_session = {
+        qid: score for qid, score in answered_map.items() if qid in session_qid_set
+    }
+    answered_ids = set(answered_in_session.keys())
+    next_q_idx = find_next_unanswered_index(session_questions, answered_ids, start_at=0)
+    time_expired = (now - quiz_start_time) >= (limit_mins * 60)
+
+    st.session_state.update(
+        {
+            "student_id": clean_sid,
+            "student_year": restored_year,
+            "quiz_questions": session_questions,
+            "answered_ids": answered_ids,
+            "current_q": next_q_idx,
+            "score": sum(answered_in_session.values()),
+            "quiz_started": True,
+            "quiz_start_time": quiz_start_time,
+            "time_expired": time_expired,
+            "submitted": False,
+            "q_start_time": now,
+            "time_sec": 0.0,
+            "student_choice": None,
+            "is_correct": False,
+            "ai_hint": None,
+            "resume_notice": (
+                f"Resumed session for **{clean_sid}** "
+                f"({len(answered_ids)}/{len(session_questions)} questions already logged)."
+                if resumed
+                else None
+            ),
+        }
+    )
+
+    st.query_params["sid"] = clean_sid
+    st.query_params["bank"] = clean_bank
+
+
 def check_admin_credentials(username: str, password: str) -> bool:
     """Validate admin credentials against st.secrets using constant-time comparison."""
     expected_user = st.secrets.get("ADMIN_USER", "")
@@ -110,7 +309,6 @@ def normalize_latex(text, inline_only: bool = False) -> str:
         return ""
     s = str(text).strip()
 
-    # Convert \[ ... \] display math
     s = re.sub(
         r"\\\[(.*?)\\\]",
         lambda m: f"${m.group(1).strip()}$"
@@ -119,15 +317,12 @@ def normalize_latex(text, inline_only: bool = False) -> str:
         s,
         flags=re.DOTALL,
     )
-    # Convert \( ... \) inline math (strip inner edge spaces so KaTeX parses reliably)
     s = re.sub(r"\\\((.*?)\\\)", lambda m: f"${m.group(1).strip()}$", s, flags=re.DOTALL)
 
     if inline_only:
-        # Flatten $$ ... $$ blocks to inline $...$ and remove line breaks for st.radio labels
         s = re.sub(r"\$\$(.*?)\$\$", lambda m: f"${m.group(1).strip()}$", s, flags=re.DOTALL)
         s = re.sub(r"\s*\n\s*", " ", s)
     else:
-        # Ensure $$ ... $$ blocks sit on clean lines without colliding with surrounding text
         s = re.sub(
             r"\$\$(.*?)\$\$",
             lambda m: f"\n\n$$\n{m.group(1).strip()}\n$$\n\n",
@@ -309,6 +504,29 @@ if is_admin:
             except Exception as e:
                 st.error(f"Failed to save settings: {e}")
 
+        st.write("---")
+        with st.expander("🔄 Reset a Student's Session (Retakes / Pilot Testing)"):
+            reset_sid = st.text_input("Student Name / ID to reset:", key="reset_sid_input")
+            clear_logs = st.checkbox(
+                "Also delete their logged answers in Responses_Log for the active bank",
+                value=False,
+            )
+            if st.button("Reset Student Progress"):
+                if reset_sid.strip():
+                    try:
+                        rem_sess, rem_logs = delete_student_records(
+                            reset_sid, str(active_bank), clear_responses=clear_logs
+                        )
+                        st.cache_data.clear()
+                        st.success(
+                            f"Reset complete for '{reset_sid.strip()}' on '{active_bank}': "
+                            f"removed {rem_sess} session record(s) and {rem_logs} response row(s)."
+                        )
+                    except Exception as e:
+                        st.error(f"Failed to reset student session: {e}")
+                else:
+                    st.warning("Enter a Student ID first.")
+
     with tab3:
         st.write("### Bulk Import Questions")
         template_csv = (
@@ -403,13 +621,14 @@ else:
         st.warning("The active question bank currently has no questions. Please contact your instructor.")
         st.stop()
 
-    if "current_q" not in st.session_state:
+    if "quiz_started" not in st.session_state:
         st.session_state.update(
             {
                 "current_q": 0,
                 "score": 0,
                 "quiz_started": False,
                 "quiz_questions": [],
+                "answered_ids": set(),
                 "quiz_start_time": None,
                 "time_expired": False,
                 "submitted": False,
@@ -418,8 +637,29 @@ else:
                 "student_choice": None,
                 "is_correct": False,
                 "ai_hint": None,
+                "resume_notice": None,
             }
         )
+
+    # Auto-resume after browser refresh if URL contains student ID for the active bank
+    if not st.session_state.quiz_started:
+        qp_sid = str(st.query_params.get("sid", "")).strip()
+        qp_bank = str(st.query_params.get("bank", "")).strip()
+        if qp_sid and qp_bank == str(active_bank).strip():
+            with st.spinner("Restoring your quiz session..."):
+                try:
+                    start_or_resume_session(
+                        student_id=qp_sid,
+                        student_year="Year 1",
+                        bank_df=df,
+                        bank_name=str(active_bank),
+                        max_q=max_questions,
+                        shuffle=shuffle_questions,
+                        limit_mins=time_limit_mins,
+                    )
+                    st.rerun()
+                except Exception as e:
+                    st.warning(f"Could not auto-resume session; enter your Student ID below. ({e})")
 
     planned_total_q = min(max_questions, len(df))
 
@@ -429,29 +669,28 @@ else:
         order_label = "Randomized" if shuffle_questions else "Fixed"
         st.info(
             f"📋 **Questions:** {planned_total_q} ({order_label} order) | "
-            f"⏳ **Time Limit:** {time_limit_mins} minutes"
+            f"⏳ **Time Limit:** {time_limit_mins} minutes\n\n"
+            f"💡 If your browser refreshes mid-quiz, re-entering your exact Student ID resumes your progress."
         )
         student_id = st.text_input("Student Name / ID")
         student_year = st.selectbox("Year of Study", ["Year 1", "Year 2", "Year 3+"])
 
-        if st.button("Start Quiz", type="primary"):
+        if st.button("Start / Resume Quiz", type="primary"):
             if student_id.strip():
-                indices = list(range(len(df)))
-                if shuffle_questions:
-                    random.shuffle(indices)
-                selected_indices = indices[:planned_total_q]
-
-                now = time.time()
-                st.session_state.student_id = student_id.strip()
-                st.session_state.student_year = student_year
-                st.session_state.quiz_questions = df.iloc[selected_indices].to_dict(
-                    orient="records"
-                )
-                st.session_state.quiz_started = True
-                st.session_state.quiz_start_time = now
-                st.session_state.q_start_time = now
-                st.session_state.time_expired = False
-                st.rerun()
+                with st.spinner("Loading quiz session..."):
+                    try:
+                        start_or_resume_session(
+                            student_id=student_id,
+                            student_year=student_year,
+                            bank_df=df,
+                            bank_name=str(active_bank),
+                            max_q=max_questions,
+                            shuffle=shuffle_questions,
+                            limit_mins=time_limit_mins,
+                        )
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Could not start quiz session: {e}")
             else:
                 st.warning("Please enter your Student ID to begin.")
 
@@ -459,6 +698,10 @@ else:
     else:
         session_questions = st.session_state.quiz_questions
         total_q = len(session_questions)
+
+        if st.session_state.get("resume_notice"):
+            st.info(f"🔄 {st.session_state.resume_notice}")
+            st.session_state.resume_notice = None
 
         if not st.session_state.time_expired and st.session_state.current_q < total_q:
             # Hard enforcement check on full rerun
@@ -470,11 +713,14 @@ else:
 
             q_idx = st.session_state.current_q
             q_data = session_questions[q_idx]
-            q_id_str = str(q_data.get("question_id", f"Q{q_idx + 1}"))
+            q_id_str = str(q_data.get("question_id", f"Q{q_idx + 1}")).strip()
+            completed_count = len(st.session_state.answered_ids)
 
-            st.progress(q_idx / total_q, text=f"Question {q_idx + 1} of {total_q} ({q_id_str})")
+            st.progress(
+                completed_count / total_q,
+                text=f"Question {q_idx + 1} of {total_q} ({q_id_str}) — {completed_count} completed",
+            )
 
-            # Render question stem inside a clean bordered container so block $$...$$ math renders cleanly
             with st.container(border=True):
                 st.markdown(normalize_latex(q_data["question_text"]))
 
@@ -530,6 +776,13 @@ else:
                         st.session_state.time_expired = True
                         st.rerun()
 
+                    if q_id_str in st.session_state.answered_ids:
+                        # Guard against duplicate submission
+                        st.session_state.current_q = find_next_unanswered_index(
+                            session_questions, st.session_state.answered_ids, start_at=q_idx + 1
+                        )
+                        st.rerun()
+
                     if selected_code and diff_rating:
                         st.session_state.time_sec = round(
                             time.time() - st.session_state.q_start_time, 1
@@ -540,6 +793,7 @@ else:
                         st.session_state.is_correct = student_letter == correct_letter
                         st.session_state.student_choice = student_letter
                         st.session_state.submitted = True
+                        st.session_state.answered_ids.add(q_id_str)
 
                         if st.session_state.is_correct:
                             st.session_state.score += 1
@@ -619,7 +873,11 @@ else:
                         st.info(f"🤖 **AI Tutor Hint:**\n\n{st.session_state.ai_hint}")
 
                 if st.button("Next Question ➡️"):
-                    st.session_state.current_q += 1
+                    st.session_state.current_q = find_next_unanswered_index(
+                        session_questions,
+                        st.session_state.answered_ids,
+                        start_at=q_idx + 1,
+                    )
                     st.session_state.submitted = False
                     st.session_state.ai_hint = None
                     st.session_state.q_start_time = time.time()
@@ -627,13 +885,18 @@ else:
 
         # --- END SCREEN ---
         else:
-            if st.session_state.time_expired:
+            if st.session_state.time_expired and len(st.session_state.answered_ids) < total_q:
                 st.warning("⏰ **Time is up!** Your submitted answers have been recorded.")
             else:
                 st.balloons()
                 st.write("### Quiz Complete! 🎉")
 
-            st.write(f"**Final Score:** {st.session_state.score} / {total_q}")
+            st.write(
+                f"**Student:** {st.session_state.student_id} | "
+                f"**Answered:** {len(st.session_state.answered_ids)} / {total_q} | "
+                f"**Final Score:** {st.session_state.score} / {total_q}"
+            )
             if st.button("Return to Start"):
+                st.query_params.clear()
                 st.session_state.clear()
                 st.rerun()
